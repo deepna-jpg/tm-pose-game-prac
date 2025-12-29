@@ -69,12 +69,20 @@ class PoseEngine {
   /**
    * 메인 루프
    */
-  async loop() {
+  async loop(timestamp) {
     if (!this.isRunning) return;
 
-    this.webcam.update(); // 웹캠 프레임 업데이트
-    await this.predict();
-    this.animationId = window.requestAnimationFrame(() => this.loop());
+    // Throttle prediction to ~20FPS (50ms) to save CPU for Game Render Loop
+    if (!this.lastPredictTime) this.lastPredictTime = 0;
+    const elapsed = timestamp - this.lastPredictTime;
+
+    if (elapsed > 50) {
+      this.webcam.update(); // 웹캠 프레임 업데이트
+      await this.predict();
+      this.lastPredictTime = timestamp;
+    }
+
+    this.animationId = window.requestAnimationFrame((ts) => this.loop(ts));
   }
 
   /**

@@ -1,162 +1,237 @@
 /**
  * gameEngine.js
- * 게임 단계, 명령, 점수, 제한시간 등 게임 규칙 전체를 담당
+ * Pose Driver: Fuel Rush
  *
- * 포즈 인식을 활용한 게임 로직을 관리하는 엔진
- * (현재는 기본 템플릿이므로 향후 게임 로직 추가 가능)
+ * Core game logic for the lane-based survival racing game.
+ * Manages state: Fuel, Distance, Speed, Objects, and Player Lane.
  */
 
 class GameEngine {
   constructor() {
-    this.score = 0;
+    this.reset();
+
+    // Config
+    // Config
+    // Canvas Width: 600px. Road: 150px ~ 450px (Width 300).
+    // Lanes centered at: 200, 300, 400
+    this.LANES = [200, 300, 400];
+    this.LANE_WIDTH = 100;
+
+    // Callbacks
+    this.onFuelChange = null;
+    this.onDistanceChange = null;
+    this.onGameStateChange = null; // (state, metadata)
+    this.onBoostChange = null; // (isBoosting)
+  }
+
+  reset() {
+    this.state = 'IDLE'; // IDLE, READY, PLAYING, GAMEOVER
+
+    // Player State
+    this.playerLane = 1; // 0, 1, 2
+    this.playerX = 300; // Center of 600px canvas
+    this.targetX = 300;
+
+    // Game Stats
+    this.fuel = 100;
+    this.distance = 0;
     this.level = 1;
-    this.timeLimit = 0;
-    this.currentCommand = null;
-    this.isGameActive = false;
-    this.gameTimer = null;
-    this.onCommandChange = null; // 명령 변경 콜백
-    this.onScoreChange = null; // 점수 변경 콜백
-    this.onGameEnd = null; // 게임 종료 콜백
+    this.baseSpeed = 200; // pixels per second
+    this.currentSpeed = 200;
+
+    // Boost State
+    this.isBoosting = false;
+    this.boostTimer = 0;
+    this.superSpeedMultiplier = 2.0;
+
+    // Objects
+    this.objects = []; // { type: 'OBSTACLE'|'FUEL'|'SUPER', lane: 0-2, y: number, id: number }
+    this.spawnTimer = 0;
+    this.nextSpawnInterval = 1.0;
   }
 
   /**
-   * 게임 시작
-   * @param {Object} config - 게임 설정 { timeLimit, commands }
+   * Start the game properly with a countdown phase
    */
-  start(config = {}) {
-    this.isGameActive = true;
-    this.score = 0;
-    this.level = 1;
-    this.timeLimit = config.timeLimit || 60; // 기본 60초
-    this.commands = config.commands || []; // 게임 명령어 배열
+  init() {
+    this.reset();
+    this.setState('READY');
 
-    if (this.timeLimit > 0) {
-      this.startTimer();
-    }
-
-    // 첫 번째 명령 발급 (게임 모드일 경우)
-    if (this.commands.length > 0) {
-      this.issueNewCommand();
-    }
-  }
-
-  /**
-   * 게임 중지
-   */
-  stop() {
-    this.isGameActive = false;
-    this.clearTimer();
-
-    if (this.onGameEnd) {
-      this.onGameEnd(this.score, this.level);
-    }
-  }
-
-  /**
-   * 타이머 시작
-   */
-  startTimer() {
-    this.gameTimer = setInterval(() => {
-      this.timeLimit--;
-
-      if (this.timeLimit <= 0) {
-        this.stop();
+    // 3 seconds countdown
+    let countdown = 3;
+    const interval = setInterval(() => {
+      if (this.onGameStateChange) this.onGameStateChange('READY', countdown);
+      countdown--;
+      if (countdown < 0) {
+        clearInterval(interval);
+        this.start();
       }
     }, 1000);
   }
 
-  /**
-   * 타이머 정리
-   */
-  clearTimer() {
-    if (this.gameTimer) {
-      clearInterval(this.gameTimer);
-      this.gameTimer = null;
+  start() {
+    this.setState('PLAYING');
+    this.lastTime = performance.now();
+    this.gameLoop();
+  }
+
+  stop() {
+    this.setState('GAMEOVER');
+  }
+
+  setState(newState) {
+    this.state = newState;
+    if (this.onGameStateChange) {
+      this.onGameStateChange(newState, {
+        score: Math.floor(this.distance),
+        fuel: this.fuel
+      });
     }
   }
 
   /**
-   * 새로운 명령 발급
+   * Called every animation frame
+   * @param {number} timestamp 
    */
-  issueNewCommand() {
-    if (this.commands.length === 0) return;
+  update(deltaTime) {
+    if (this.state !== 'PLAYING') return;
 
-    const randomIndex = Math.floor(Math.random() * this.commands.length);
-    this.currentCommand = this.commands[randomIndex];
+    // 1. Update Distance
+    const moveDist = this.currentSpeed * deltaTime;
+    this.distance += moveDist * 0.1; // Scale down for meters
 
-    if (this.onCommandChange) {
-      this.onCommandChange(this.currentCommand);
+    // Update Level based on distance (every 500m)
+    const newLevel = Math.floor(this.distance / 500) + 1;
+    if (newLevel !== this.level) {
+      this.level = newLevel;
+      // Optional: Trigger level up event if needed
+    }
+
+    if (this.onDistanceChange) this.onDistanceChange(Math.floor(this.distance));
+
+    // 2. Update Fuel
+    if (this.isBoosting) {
+      this.boostTimer -= deltaTime;
+      if (this.boostTimer <= 0) {
+        this.endBoost();
+      }
+    } else {
+      // Fuel consumption increases with distance/speed
+      const consumptionRate = 3.0 + (this.distance * 0.001);
+      this.fuel -= consumptionRate * deltaTime;
+      if (this.fuel <= 0) {
+        this.fuel = 0;
+        this.stop();
+      }
+    }
+    if (this.onFuelChange) this.onFuelChange(this.fuel);
+
+    // 3. Update Player Position (Lerp)
+    // Use properties from config (LANES) instead of manual calc
+    this.targetX = this.LANES[this.playerLane];
+    // Smooth factor 10.0 means fast response, but smooth
+    this.playerX += (this.targetX - this.playerX) * 10.0 * deltaTime;
+
+    // 4. Object Spawning
+    this.spawnTimer -= deltaTime;
+    if (this.spawnTimer <= 0) {
+      this.spawnObject();
+      this.spawnTimer = this.nextSpawnInterval / (1 + this.distance * 0.0005); // Spawn faster over time
+    }
+
+    // 5. Update Objects & Collision
+    this.updateObjects(deltaTime);
+  }
+
+  spawnObject() {
+    const lane = Math.floor(Math.random() * 3);
+    const typeRoll = Math.random();
+    let type = 'OBSTACLE';
+
+    // Adjusted Balance: 
+    // 8% Super Charger
+    // 50% Fuel (Increased from 30%)
+    // 42% Obstacle
+    if (typeRoll < 0.08) type = 'SUPER';
+    else if (typeRoll < 0.58) type = 'FUEL';
+
+    // Prevent spawning on top of each other (simple check)
+    // For now just push
+    this.objects.push({
+      type: type,
+      lane: lane,
+      y: -50, // Start above screen
+      width: 40,
+      height: 40
+    });
+  }
+
+  updateObjects(deltaTime) {
+    for (let i = this.objects.length - 1; i >= 0; i--) {
+      const obj = this.objects[i];
+      obj.y += this.currentSpeed * deltaTime;
+
+      // Collision Check (Simple AABB)
+      const playerY = 350; // Updated for 600x450 screen
+
+      // Hitbox check
+      if (
+        obj.type !== 'EXPLOSION' &&
+        obj.lane === this.playerLane &&
+        obj.y > playerY - 40 &&
+        obj.y < playerY + 40
+      ) {
+        this.handleCollision(obj, i);
+        continue;
+      }
+
+      // Out of bounds (Screen Height 450)
+      if (obj.y > 500) {
+        this.objects.splice(i, 1);
+      }
     }
   }
 
-  /**
-   * 포즈 인식 결과 처리
-   * @param {string} detectedPose - 인식된 포즈 이름
-   */
-  onPoseDetected(detectedPose) {
-    if (!this.isGameActive) return;
-
-    // 현재 명령과 일치하는지 확인
-    if (this.currentCommand && detectedPose === this.currentCommand) {
-      this.addScore(10); // 점수 추가
-      this.issueNewCommand(); // 새로운 명령 발급
+  handleCollision(obj, index) {
+    if (obj.type === 'FUEL') {
+      this.objects.splice(index, 1);
+      this.fuel = Math.min(100, this.fuel + 20);
+    } else if (obj.type === 'SUPER') {
+      this.objects.splice(index, 1);
+      this.startBoost();
+    } else if (obj.type === 'OBSTACLE') {
+      if (this.isBoosting) {
+        // Destroy Obstacle! Visual Effect
+        obj.type = 'EXPLOSION';
+        // It will move down and disappear naturally
+      } else {
+        this.objects.splice(index, 1);
+        this.fuel -= 15;
+        this.currentSpeed *= 0.5; // Temporarily slow down
+        setTimeout(() => { if (!this.isBoosting) this.currentSpeed = this.baseSpeed; }, 500);
+      }
     }
   }
 
-  /**
-   * 점수 추가
-   * @param {number} points - 추가할 점수
-   */
-  addScore(points) {
-    this.score += points;
-
-    // 레벨업 로직 (예: 100점마다)
-    if (this.score >= this.level * 100) {
-      this.level++;
-    }
-
-    if (this.onScoreChange) {
-      this.onScoreChange(this.score, this.level);
-    }
+  startBoost() {
+    this.isBoosting = true;
+    this.boostTimer = 5.0; // 5 seconds
+    this.currentSpeed = this.baseSpeed * this.superSpeedMultiplier;
+    if (this.onBoostChange) this.onBoostChange(true);
   }
 
-  /**
-   * 명령 변경 콜백 등록
-   * @param {Function} callback - (command) => void
-   */
-  setCommandChangeCallback(callback) {
-    this.onCommandChange = callback;
+  endBoost() {
+    this.isBoosting = false;
+    this.currentSpeed = this.baseSpeed;
+    if (this.onBoostChange) this.onBoostChange(false);
   }
 
-  /**
-   * 점수 변경 콜백 등록
-   * @param {Function} callback - (score, level) => void
-   */
-  setScoreChangeCallback(callback) {
-    this.onScoreChange = callback;
-  }
-
-  /**
-   * 게임 종료 콜백 등록
-   * @param {Function} callback - (finalScore, finalLevel) => void
-   */
-  setGameEndCallback(callback) {
-    this.onGameEnd = callback;
-  }
-
-  /**
-   * 현재 게임 상태 반환
-   */
-  getGameState() {
-    return {
-      isActive: this.isGameActive,
-      score: this.score,
-      level: this.level,
-      timeRemaining: this.timeLimit,
-      currentCommand: this.currentCommand
-    };
+  // Input Handler
+  setTargetLane(poseName) {
+    if (poseName === 'Left') this.playerLane = 0;
+    else if (poseName === 'Center') this.playerLane = 1;
+    else if (poseName === 'Right') this.playerLane = 2;
   }
 }
 
-// 전역으로 내보내기
 window.GameEngine = GameEngine;
